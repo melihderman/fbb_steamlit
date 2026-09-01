@@ -1,19 +1,32 @@
-# file: fbb_app.py
-import streamlit as st
-import pandas as pd
+"""Streamlit-Dashboard für die Büro-Simulation aus `fbb_simulation`.
+
+Die Sidebar sammelt alle Eingaben (Simulationsparameter, Profile der
+Organisationseinheiten, Meeting-Verteilungen, Wochengewichte). "Run Simulation"
+startet `run_simulation` und legt das Ergebnis in `st.session_state` ab.
+
+Der Ergebnisbereich rechnet ausschliesslich auf diesem gespeicherten Ergebnis.
+Die Folge-Eingaben (Anzahl Standardarbeitsplätze, Arbeitsmöglichkeiten,
+Sekundärarbeitsplätze) und die daraus abgeleiteten Risikokennwerte reagieren
+daher sofort, ohne die teure Simulation erneut laufen zu lassen.
+
+Start:  streamlit run streamlit_app.py
+"""
+
 from datetime import date
 
-# WICHTIG: aus deiner vorhandenen Datei importieren
+import pandas as pd
+import streamlit as st
+
 from fbb_simulation import (
-    run_simulation,
-    plot_tagespeak,
-    plot_meetingrooms,
-    compute_tagespeak_stats,
+    build_week_weighting_from_weeks,
     compute_meetingroom_stats,
     compute_reserve_am_jahrespeak,
     compute_tage_ohne_standard_mit_arbeitsmoeglichkeit,
     compute_tage_ohne_standard_und_arbeitsmoeglichkeit,
-    build_week_weighting_from_weeks,
+    compute_tagespeak_stats,
+    plot_meetingrooms,
+    plot_tagespeak,
+    run_simulation,
     scale_week_weighting,
 )
 
@@ -21,19 +34,35 @@ st.set_page_config(page_title="Office Simulation Dashboard", layout="wide")
 st.title("🏢 Office Simulation Dashboard")
 
 # ---------------------------
-# Defaults
+# Konstanten & Vorgabewerte
 # ---------------------------
-default_start_date = date(2025, 1, 1)
-default_end_date = date(2025, 12, 31)
 
-default_week_factor = {
+#: Fester Seed - gleiche Eingaben liefern damit reproduzierbare Ergebnisse.
+SEED = 42
+
+#: Relative Toleranz für Beschäftigungsgrad und Präsenz-Balancing.
+EMPLOYMENT_RATE_TOLERANCE = 0.05
+
+#: Reihenfolge der Meetingraum-Grössenklassen in der Auswertung.
+ROOM_ORDER = ("klein", "mittel", "gross")
+
+#: Anteil der Tagesbedarfsstunden, ab dem ein Tag als eingeschränkt gilt.
+RISK_THRESHOLD = 0.02
+
+DEFAULT_START_DATE = date(2025, 1, 1)
+DEFAULT_END_DATE = date(2025, 12, 31)
+
+#: Relative Präsenz je Wochentag (Mo-Fr).
+DEFAULT_WEEK_FACTOR = {
     "mon": 0.175,
     "tue": 0.245,
     "wed": 0.23,
     "thu": 0.23,
     "fri": 0.12,
 }
-default_week_scale = {
+
+#: Relatives Gewicht je ISO-Kalenderwoche (Ferien-/Saisoneffekte).
+DEFAULT_WEEK_SCALE = {
     1: 33,
     2: 33,
     3: 33,
@@ -87,7 +116,9 @@ default_week_scale = {
     51: 27,
     52: 27,
 }
-default_profiles = {
+
+#: Organisationseinheiten mit Kopfzahl, Beschäftigungsgrad, Büro- und Meetinganteil.
+DEFAULT_PROFILES = {
     "Abteilung_A": {
         "num_employees": 40,
         "num_fixed_employees": 0,
@@ -95,7 +126,7 @@ default_profiles = {
         "office": 0.7,
         "meeting": 0.3,
         "not_office": 0.3,
-        "week_factor": default_week_factor,
+        "week_factor": DEFAULT_WEEK_FACTOR,
     },
     "Team_B": {
         "num_employees": 30,
@@ -104,7 +135,7 @@ default_profiles = {
         "office": 0.6,
         "meeting": 0.25,
         "not_office": 0.4,
-        "week_factor": default_week_factor,
+        "week_factor": DEFAULT_WEEK_FACTOR,
     },
     "Funktion_C": {
         "num_employees": 30,
@@ -113,10 +144,12 @@ default_profiles = {
         "office": 0.8,
         "meeting": 0.4,
         "not_office": 0.2,
-        "week_factor": default_week_factor,
+        "week_factor": DEFAULT_WEEK_FACTOR,
     },
 }
-default_meeting_size_dist = {
+
+#: Verteilung der Teilnehmerzahl je Meeting.
+DEFAULT_MEETING_SIZE_DIST = {
     2: 0.45,
     3: 0.25,
     4: 0.15,
@@ -130,7 +163,9 @@ default_meeting_size_dist = {
     12: 0.01,
     13: 0.01,
 }
-default_meeting_duration_dist = {
+
+#: Verteilung der Meetingdauer in Stunden.
+DEFAULT_MEETING_DURATION_DIST = {
     0.5: 0.1,
     1.0: 0.6,
     1.5: 0.1,
@@ -140,7 +175,9 @@ default_meeting_duration_dist = {
     3.5: 0.01,
     4.0: 0.02,
 }
-default_meeting_start_time_dist = {
+
+#: Verteilung der Meeting-Startzeiten (Tageszeit als Dezimalstunde).
+DEFAULT_MEETING_START_TIME_DIST = {
     8: 0.07,
     8.5: 0.05,
     9: 0.09,
@@ -160,110 +197,143 @@ default_meeting_start_time_dist = {
     16: 0.05,
     16.5: 0.03,
 }
-default_meeting_room_max_size = {"klein": 4, "mittel": 8, "gross": 16}
+
+#: Maximale Teilnehmerzahl je Meetingraum-Grössenklasse.
+DEFAULT_MEETING_ROOM_MAX_SIZE = {"klein": 4, "mittel": 8, "gross": 16}
+
 
 # ---------------------------
-# Helpers
+# Hilfsfunktionen
 # ---------------------------
 def normalize_dict(d: dict) -> dict:
-    """Skaliert die Werte eines dict so, dass sie sich zu 1 aufsummieren."""
+    """Skaliert die Werte eines dict so, dass sie sich zu 1 aufsummieren.
 
+    Ein dict ohne positive Summe wird unverändert zurückgegeben.
+    """
     s = sum(d.values())
     return {k: v / s for k, v in d.items()} if s > 0 else d
 
+
+def dist_editor(subheader: str, defaults: dict, value_col: str) -> dict:
+    """Editierbare Verteilungstabelle in der Sidebar; liefert sie normiert zurück.
+
+    Parameters
+    ----------
+    subheader : str
+        Überschrift des Sidebar-Abschnitts.
+    defaults : dict
+        Vorbelegung als ``{Wert: Wahrscheinlichkeit}``.
+    value_col : str
+        Spaltenname der Wertespalte (z.B. 'size', 'duration').
+    """
+    st.sidebar.subheader(subheader)
+    df = pd.DataFrame(list(defaults.items()), columns=[value_col, "probability"])
+    df = st.sidebar.data_editor(df, num_rows="dynamic")
+    return normalize_dict(dict(zip(df[value_col], df["probability"])))
+
+
+def build_profiles(edited_df: pd.DataFrame) -> dict:
+    """Wandelt die editierte Profiltabelle zurück in das Profil-dict der Simulation.
+
+    Die Wochentagsspalten (`wf_*`) werden je Einheit wieder zu einem normierten
+    `week_factor` zusammengefasst.
+    """
+    wf_columns = [c for c in edited_df.columns if c.startswith("wf_")]
+    profiles = {}
+    for _, row in edited_df.iterrows():
+        week_factor = {c.replace("wf_", ""): row[c] for c in wf_columns}
+        raw_num_fixed = row.get("num_fixed_employees", 0)
+        profiles[row["unit"]] = {
+            "num_employees": int(row["num_employees"]),
+            "num_fixed_employees": (
+                int(raw_num_fixed) if pd.notna(raw_num_fixed) else 0
+            ),
+            "employment_rate": float(row["employment_rate"]),
+            "office": float(row["office"]),
+            "meeting": float(row["meeting"]),
+            "not_office": float(row["not_office"]),
+            "week_factor": normalize_dict(week_factor),
+        }
+    return profiles
+
+
+def build_room_bounds(
+    meeting_room_max_size: dict, meeting_size_dist: dict
+) -> dict[str, tuple[int, int]]:
+    """Leitet je Raumklasse das Teilnehmer-Intervall (von, bis) aus den Kapazitäten ab.
+
+    Die Untergrenze der kleinsten Klasse ist die kleinste vorkommende
+    Meetinggrösse, jede weitere Klasse beginnt bei der Kapazität der vorhergehenden
+    plus eins.
+    """
+    lower = (int(min(meeting_size_dist)) if meeting_size_dist else 2) - 1
+    bounds = {}
+    for room in ROOM_ORDER:
+        cap = int(meeting_room_max_size.get(room, lower))
+        bounds[room] = (lower + 1, cap)
+        lower = cap
+    return bounds
+
+
 # ---------------------------
-# Sidebar
+# Sidebar: Simulationsparameter
 # ---------------------------
 st.sidebar.header("Simulation Settings")
 iterations = st.sidebar.slider("Iterations", 1, 200, 20)
-seed = 42
 min_bg = st.sidebar.slider("Min BG", 0.0, 1.0, 0.4, 0.1)
 max_bg = st.sidebar.slider("Max BG", 0.0, 1.0, 1.0, 0.1)
 step_bg = st.sidebar.slider("Step BG", 0.01, 0.2, 0.1, 0.01)
-tolerance = (
-    0.05  # = st.sidebar.slider("Employment Rate Tolerance", 0.0, 0.2, 0.05, 0.01)
-)
 weeks_not_working = st.sidebar.slider("Weeks Not Working", 0, 12, 7)
 min_cleardesk_hours = st.sidebar.slider("Cleardesk Hours", 0.5, 4.0, 2.0, 0.5)
 cut_off_quantile = st.sidebar.slider("Cut-off Quantile", 0.0, 0.5, 0.2, 0.05)
 
-# Profiles
+# ---------------------------
+# Sidebar: Profile
+# ---------------------------
 st.sidebar.subheader("Profiles")
 profiles_df = (
-    pd.DataFrame.from_dict(default_profiles, orient="index")
+    pd.DataFrame.from_dict(DEFAULT_PROFILES, orient="index")
     .reset_index()
     .rename(columns={"index": "unit"})
 )
+# week_factor in eigene wf_*-Spalten ausklappen, damit er editierbar wird
 week_df = profiles_df["week_factor"].apply(pd.Series)
 week_df.columns = [f"wf_{c}" for c in week_df.columns]
 profiles_df = pd.concat([profiles_df.drop(columns=["week_factor"]), week_df], axis=1)
-edited_df = st.sidebar.data_editor(profiles_df, num_rows="dynamic")
+profiles = build_profiles(st.sidebar.data_editor(profiles_df, num_rows="dynamic"))
 
-profiles = {}
-for _, row in edited_df.iterrows():
-    wf_cols = {
-        c.replace("wf_", ""): row[c] for c in edited_df.columns if c.startswith("wf_")
-    }
-    raw_num_fixed = row.get("num_fixed_employees", 0)
-    num_fixed_employees = int(raw_num_fixed) if pd.notna(raw_num_fixed) else 0
-    profiles[row["unit"]] = {
-        "num_employees": int(row["num_employees"]),
-        "num_fixed_employees": num_fixed_employees,
-        "employment_rate": float(row["employment_rate"]),
-        "office": float(row["office"]),
-        "meeting": float(row["meeting"]),
-        "not_office": float(row["not_office"]),
-        "week_factor": normalize_dict(wf_cols),
-    }
-
-# Meeting Size Distribution
-st.sidebar.subheader("Meeting Size Distribution")
-size_df = pd.DataFrame(
-    list(default_meeting_size_dist.items()), columns=["size", "probability"]
+# ---------------------------
+# Sidebar: Meeting-Verteilungen
+# ---------------------------
+meeting_size_dist = dist_editor(
+    "Meeting Size Distribution", DEFAULT_MEETING_SIZE_DIST, "size"
 )
-size_df = st.sidebar.data_editor(size_df, num_rows="dynamic")
-meeting_size_dist = normalize_dict(dict(zip(size_df["size"], size_df["probability"])))
-
-# Meeting Duration Distribution
-st.sidebar.subheader("Meeting Duration Distribution")
-duration_df = pd.DataFrame(
-    list(default_meeting_duration_dist.items()), columns=["duration", "probability"]
+meeting_duration_dist = dist_editor(
+    "Meeting Duration Distribution", DEFAULT_MEETING_DURATION_DIST, "duration"
 )
-duration_df = st.sidebar.data_editor(duration_df, num_rows="dynamic")
-meeting_duration_dist = normalize_dict(
-    dict(zip(duration_df["duration"], duration_df["probability"]))
+meeting_start_time_dist = dist_editor(
+    "Meeting Start Time Distribution", DEFAULT_MEETING_START_TIME_DIST, "start_time"
 )
 
-# Meeting Start Time Distribution
-st.sidebar.subheader("Meeting Start Time Distribution")
-start_df = pd.DataFrame(
-    list(default_meeting_start_time_dist.items()), columns=["start_time", "probability"]
-)
-start_df = st.sidebar.data_editor(start_df, num_rows="dynamic")
-meeting_start_time_dist = normalize_dict(
-    dict(zip(start_df["start_time"], start_df["probability"]))
-)
-
-# Meeting Room Max Size
 st.sidebar.subheader("Meeting Room Max Size")
-room_size_df = pd.DataFrame(
-    list(default_meeting_room_max_size.items()), columns=["room", "capacity"]
+room_size_df = st.sidebar.data_editor(
+    pd.DataFrame(
+        list(DEFAULT_MEETING_ROOM_MAX_SIZE.items()), columns=["room", "capacity"]
+    ),
+    num_rows="dynamic",
 )
-room_size_df = st.sidebar.data_editor(room_size_df, num_rows="dynamic")
 meeting_room_max_size = dict(zip(room_size_df["room"], room_size_df["capacity"]))
 
-
-# Week Scale
 st.sidebar.subheader("Week Scale")
-week_scale_df = pd.DataFrame(
-    list(default_week_scale.items()), columns=["week", "scale"]
+week_scale_df = st.sidebar.data_editor(
+    pd.DataFrame(list(DEFAULT_WEEK_SCALE.items()), columns=["week", "scale"]),
+    num_rows="dynamic",
 )
-week_scale_df = st.sidebar.data_editor(week_scale_df, num_rows="dynamic")
 week_scale = dict(zip(week_scale_df["week"], week_scale_df["scale"]))
 
 
 # ---------------------------
-# Cache: Simulation + Occupancy
+# Cache: Simulation
 # ---------------------------
 @st.cache_data(show_spinner=False)
 def _cached_simulation(
@@ -284,8 +354,7 @@ def _cached_simulation(
     meeting_duration_dist,
     meeting_start_time_dist,
 ):
-    """Cache-Wrapper um run_simulation: teure Simulation, identische Inputs → Wiederverwendung."""
-
+    """Cache-Wrapper um `run_simulation`: identische Eingaben -> Wiederverwendung."""
     return run_simulation(
         start_date=start_date,
         end_date=end_date,
@@ -308,7 +377,7 @@ def _cached_simulation(
 
 
 # ---------------------------
-# Run Simulation Button
+# Run Simulation
 # ---------------------------
 if st.sidebar.button("Run Simulation"):
     try:
@@ -316,7 +385,7 @@ if st.sidebar.button("Run Simulation"):
             st.write("📦 Baue Wochengewichtung …")
             weeks_in_range = (
                 pd.date_range(
-                    start=default_start_date, end=default_end_date, freq="W-MON"
+                    start=DEFAULT_START_DATE, end=DEFAULT_END_DATE, freq="W-MON"
                 )
                 .isocalendar()
                 .week.unique()
@@ -325,22 +394,20 @@ if st.sidebar.button("Run Simulation"):
                 weeks=weeks_in_range, weight=1.0
             )
             week_weighting = scale_week_weighting(week_weighting, week_scale)
-            s = sum(week_weighting.values())
-            if s > 0:
-                week_weighting = {k: v / s for k, v in week_weighting.items()}
+            week_weighting = normalize_dict(week_weighting)
 
             st.write("🧮 Starte Simulation …")
-            all_data, all_meetings, slot_totals = _cached_simulation(
-                default_start_date,
-                default_end_date,
+            peaks_df, all_meetings, slot_totals = _cached_simulation(
+                DEFAULT_START_DATE,
+                DEFAULT_END_DATE,
                 profiles,
                 min_bg,
                 max_bg,
                 step_bg,
-                tolerance,
+                EMPLOYMENT_RATE_TOLERANCE,
                 weeks_not_working,
                 iterations,
-                seed,
+                SEED,
                 min_cleardesk_hours,
                 meeting_room_max_size,
                 week_weighting,
@@ -351,17 +418,16 @@ if st.sidebar.button("Run Simulation"):
 
             status.update(label="Fertig ✅", state="complete")
 
-        total_fixed_employees = sum(
-            int(profile.get("num_fixed_employees", 0)) for profile in profiles.values()
-        )
-
         # Ergebnisse persistieren: Folge-Eingaben (Standardarbeitsplätze,
         # Risikokennwerte) sollen ohne erneute (teure) Simulation reagieren.
         st.session_state["sim_results"] = {
-            "all_data": all_data,
+            "peaks_df": peaks_df,
             "all_meetings": all_meetings,
             "slot_totals": slot_totals,
-            "total_fixed_employees": total_fixed_employees,
+            "total_fixed_employees": sum(
+                int(profile.get("num_fixed_employees", 0))
+                for profile in profiles.values()
+            ),
         }
 
     except Exception as e:
@@ -376,7 +442,7 @@ if st.sidebar.button("Run Simulation"):
 # ---------------------------
 if "sim_results" in st.session_state:
     res = st.session_state["sim_results"]
-    all_data = res["all_data"]
+    peaks_df = res["peaks_df"]
     all_meetings = res["all_meetings"]
     slot_totals = res["slot_totals"]
     total_fixed_employees = res["total_fixed_employees"]
@@ -387,21 +453,13 @@ if "sim_results" in st.session_state:
     # Kennzahlen
     # ---------------------------
     tagespeak_stats = compute_tagespeak_stats(
-        all_data,
+        peaks_df,
         cut_off_quantile=cut_off_quantile,
         num_fixed_employees=total_fixed_employees,
     )
-
-    room_order = ["klein", "mittel", "gross"]
-    min_meeting_size = int(min(meeting_size_dist.keys())) if meeting_size_dist else 2
-    room_bounds = {}
-    prev_max = min_meeting_size - 1
-    for r in room_order:
-        cap = int(meeting_room_max_size.get(r, prev_max))
-        room_bounds[r] = (prev_max + 1, cap)
-        prev_max = cap
+    room_bounds = build_room_bounds(meeting_room_max_size, meeting_size_dist)
     room_stats = {
-        size: compute_meetingroom_stats(all_meetings, size) for size in room_order
+        size: compute_meetingroom_stats(all_meetings, size) for size in ROOM_ORDER
     }
 
     st.subheader("Einzelarbeitsplätze")
@@ -409,26 +467,22 @@ if "sim_results" in st.session_state:
     col1.metric("Absoluter Jahrespeak", f"{tagespeak_stats['max_daily_peak']:.0f}")
     col2.metric("Max. Ø-Tagespeak", f"{tagespeak_stats['max_avg_peak']:.0f}")
     with st.expander("Verteilung ansehen"):
-        fig1 = plot_tagespeak(
-            all_data,
-            cut_off_quantile,
-            total_fixed_employees,
+        st.pyplot(
+            plot_tagespeak(peaks_df, cut_off_quantile, total_fixed_employees),
+            clear_figure=True,
         )
-        st.pyplot(fig1, clear_figure=True)
 
     st.subheader("Meetingräume")
-    cols = st.columns(len(room_order))
-    for col, size in zip(cols, room_order):
+    for col, size in zip(st.columns(len(ROOM_ORDER)), ROOM_ORDER):
         lo, hi = room_bounds[size]
         col.metric(
             f"{size.capitalize()} ({lo}–{hi} P)",
             f"{room_stats[size]['max_avg_peak']:.0f}",
         )
     with st.expander("Verteilung ansehen"):
-        for size in room_order:
+        for size in ROOM_ORDER:
             st.markdown(f"### {size.capitalize()} Meetingräume")
-            fig2 = plot_meetingrooms(all_meetings, size)
-            st.pyplot(fig2, clear_figure=True)
+            st.pyplot(plot_meetingrooms(all_meetings, size), clear_figure=True)
 
     # ---------------------------
     # Standardarbeitsplätze (editierbare Folge-Eingaben nach der Simulation)
@@ -436,7 +490,7 @@ if "sim_results" in st.session_state:
     st.subheader("Standardarbeitsplätze")
 
     def _ap_input_row(label, help_text, suggested_value, key, note=None):
-        """Zeigt Label + Simulationsvorschlag links und ein editierbares Zahlenfeld rechts an."""
+        """Zeigt Label und Simulationsvorschlag links und ein Zahlenfeld rechts an."""
         c1, c2 = st.columns([3, 1])
         with c1:
             st.markdown(f"**{label}**", help=help_text)
@@ -495,10 +549,18 @@ if "sim_results" in st.session_state:
         sekundaer_ap,
     )
     tage_mit_arbeitsmoeglichkeit = compute_tage_ohne_standard_mit_arbeitsmoeglichkeit(
-        slot_totals, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten
+        slot_totals,
+        shared_ap,
+        zugewiesen_ap,
+        arbeitsmoeglichkeiten,
+        threshold=RISK_THRESHOLD,
     )
     tage_mit_sekundaer = compute_tage_ohne_standard_und_arbeitsmoeglichkeit(
-        slot_totals, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten
+        slot_totals,
+        shared_ap,
+        zugewiesen_ap,
+        arbeitsmoeglichkeiten,
+        threshold=RISK_THRESHOLD,
     )
 
     st.metric(
@@ -510,14 +572,16 @@ if "sim_results" in st.session_state:
             "Positiv = Reserve, negativ = Überlastung."
         ),
     )
+
+    threshold_pct = f"{RISK_THRESHOLD:.0%}"
     c1, c2 = st.columns(2)
     c1.markdown(
         "**Personenstunden ohne Standard-AP, aber mit Arbeitsmöglichkeit**",
         help=(
             "Anzahl Tage pro Jahr (Ø über Replikationen) mit nennenswerter "
-            "Einschränkung: an mehr als 2% der Einzel-AP-Bedarfsstunden dieses "
-            "Tages ist kein Standardarbeitsplatz, aber eine Arbeitsmöglichkeit "
-            "verfügbar."
+            f"Einschränkung: an mehr als {threshold_pct} der Einzel-AP-Bedarfsstunden "
+            "dieses Tages ist kein Standardarbeitsplatz, aber eine "
+            "Arbeitsmöglichkeit verfügbar."
         ),
     )
     c1.caption("Anzahl Tage pro Jahr mit nennenswerter Einschränkung")
@@ -527,9 +591,9 @@ if "sim_results" in st.session_state:
         "**Personenstunden ohne Alternative zur Nutzung eines Sekundär-APs**",
         help=(
             "Anzahl Tage pro Jahr (Ø über Replikationen) mit nennenswerter "
-            "Einschränkung: an mehr als 2% der Einzel-AP-Bedarfsstunden dieses "
-            "Tages ist weder ein Standardarbeitsplatz noch eine Arbeitsmöglichkeit, "
-            "aber ein Sekundärarbeitsplatz verfügbar."
+            f"Einschränkung: an mehr als {threshold_pct} der Einzel-AP-Bedarfsstunden "
+            "dieses Tages ist weder ein Standardarbeitsplatz noch eine "
+            "Arbeitsmöglichkeit, aber ein Sekundärarbeitsplatz verfügbar."
         ),
     )
     c2.caption("Anzahl Tage pro Jahr mit nennenswerter Einschränkung")
