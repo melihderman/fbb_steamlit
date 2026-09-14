@@ -1859,6 +1859,43 @@ def compute_tagespeak_stats(
     }
 
 
+def select_bemessungslauf(
+    df: pd.DataFrame,
+    cut_off_quantile: float = CUT_OFF_QUANTILE,
+    num_fixed_employees: int = 0,
+) -> int:
+    """Nummer der Replikation, auf der die Dimensionierung beruht ("Bemessungslauf").
+
+    Gewählt wird die Replikation, in der der höchste durchschnittliche Tagespeak
+    auftritt - also genau der Lauf, aus dem `compute_tagespeak_stats` den Wert
+    ``max_avg_peak`` bezieht. Empfehlung (`compute_ap_empfehlung`) und
+    Risikokennwerte rechnen auf derselben Replikation, damit die angezeigten
+    Kennwerte zur ausgewiesenen Empfehlung passen.
+
+    Parameters
+    ----------
+    df : DataFrame
+        Peak-Tabelle aus `run_simulation` oder Slot-Daten aus
+        `run_simulation_alldata` (siehe `_tagespeak_series`).
+    cut_off_quantile : float
+        Anteil der niedrigsten Tagespeaks je Woche, der verworfen wird.
+    num_fixed_employees : int
+        Fest zugewiesene Arbeitsplätze, die zu jedem Tagespeak addiert werden.
+
+    Returns
+    -------
+    int
+        Replikationsnummer; 0 bei leerer Eingabe.
+    """
+    _, avg_peaks_per_rep = _tagespeak_series(
+        df, cut_off_quantile=cut_off_quantile, num_fixed_employees=num_fixed_employees
+    )
+    if avg_peaks_per_rep.empty:
+        return 0
+    idx = avg_peaks_per_rep.idxmax()
+    return int(idx[0]) if isinstance(idx, tuple) else int(idx)
+
+
 def plot_tagespeak(
     df: pd.DataFrame,
     cut_off_quantile: float = CUT_OFF_QUANTILE,
@@ -2005,11 +2042,47 @@ def compute_meetingroom_stats(all_meetings: pd.DataFrame, size: str) -> dict:
     }
 
 
+def _filter_replication(
+    slot_totals_df: pd.DataFrame, replication: Optional[int]
+) -> pd.DataFrame:
+    """Schränkt die Slot-Summen auf eine Replikation ein (``None`` = alle)."""
+    if replication is None:
+        return slot_totals_df
+    return slot_totals_df.loc[slot_totals_df["replication"] == replication]
+
+
+def _quantil_wert(werte: np.ndarray, quantile: float) -> float:
+    """Kleinster Wert, den mindestens `quantile` der Läufe einhalten.
+
+    Bewusst ohne Interpolation: der Rückgabewert ist immer ein tatsächlich
+    aufgetretener Lauf-Wert, und ``_quantil_wert(x, q) <= grenze`` ist exakt
+    gleichbedeutend mit "mindestens `quantile` der Läufe bleiben innerhalb der
+    Grenze". Genau diese Gleichwertigkeit macht die Suche in
+    `compute_ap_empfehlung` gültig.
+    """
+    werte = np.asarray(werte, dtype=float)
+    if werte.size == 0:
+        return 0.0
+    k = min(max(int(np.ceil(quantile * werte.size)), 1), werte.size)
+    return float(np.sort(werte)[k - 1])
+
+
+def _aggregate_days(werte, quantile: Optional[float]) -> float:
+    """Fasst Tageszahlen je Lauf zusammen: Mittel (``None``) oder Quantil."""
+    werte = np.asarray(werte, dtype=float)
+    if werte.size == 0:
+        return 0.0
+    if quantile is None:
+        return float(werte.mean())
+    return _quantil_wert(werte, quantile)
+
+
 def _daily_ap_shortfall_shares(
     slot_totals_df: pd.DataFrame,
     shared_ap: float,
     zugewiesen_ap: float,
     arbeitsmoeglichkeiten: float,
+    replication: Optional[int] = None,
 ) -> pd.DataFrame:
     """Anteil ungedeckter Standard-AP-Bedarfsstunden je Tag.
 
@@ -2026,6 +2099,7 @@ def _daily_ap_shortfall_shares(
         (Personenstunden) sowie die Anteile 'share_arbeitsmoeglichkeit' und
         'share_sekundaer'.
     """
+    slot_totals_df = _filter_replication(slot_totals_df, replication)
     demand_shared = slot_totals_df["einzel_ap"].to_numpy(dtype=float)
     demand_fixed = slot_totals_df["einzel_ap_fixed"].to_numpy(dtype=float)
     demand = demand_shared + demand_fixed
@@ -2055,18 +2129,20 @@ def _daily_ap_shortfall_shares(
     return daily
 
 
-def _avg_days_over_threshold(
-    daily: pd.DataFrame, share_col: str, threshold: float, n_reps: int
-) -> float:
-    """Mittlere Anzahl Tage je Replikation, an denen `share_col` > `threshold` liegt.
+def _days_over_threshold_je_lauf(
+    daily: pd.DataFrame, share_col: str, threshold: float
+) -> np.ndarray:
+    """Anzahl Tage je Lauf, an denen `share_col` > `threshold` liegt.
 
-    Replikationen ohne einen einzigen solchen Tag gehen mit 0 in den Mittelwert ein
-    - `n_reps` gibt daher die Gesamtzahl der Replikationen an.
+    Läufe ohne einen einzigen solchen Tag gehen mit 0 ein; gezählt wird über alle
+    in `daily` enthaltenen Replikationen - auch wenn das (wie beim Bemessungslauf)
+    eine einzelne mit beliebiger Nummer ist.
     """
-    if n_reps <= 0:
-        return 0.0
+    reps = daily["replication"].unique()
+    if len(reps) == 0:
+        return np.zeros(0)
     flagged = daily.loc[daily[share_col] > threshold].groupby("replication").size()
-    return float(flagged.reindex(range(n_reps), fill_value=0).mean())
+    return flagged.reindex(reps, fill_value=0).to_numpy(dtype=float)
 
 
 def compute_reserve_am_jahrespeak(
@@ -2076,7 +2152,7 @@ def compute_reserve_am_jahrespeak(
     arbeitsmoeglichkeiten: float,
     sekundaer_ap: float,
 ) -> float:
-    """Risikokennwert 1 - verbleibende freie Einzel-APs beim absoluten Jahrespeak.
+    """Reserve am Jahrespeak - verbleibende freie Einzel-APs beim absoluten Jahrespeak.
 
     Alle Einzelarbeitsplätze (Standard = Shared + Zugewiesen, plus
     Arbeitsmöglichkeiten und Sekundärarbeitsplätze) abzüglich des absoluten
@@ -2097,13 +2173,15 @@ def compute_tage_ohne_standard_mit_arbeitsmoeglichkeit(
     zugewiesen_ap: float,
     arbeitsmoeglichkeiten: float,
     threshold: float = 0.02,
+    replication: Optional[int] = None,
+    quantile: Optional[float] = None,
 ) -> float:
-    """Risikokennwert 2 - Tage ohne Standard-AP, aber mit Arbeitsmöglichkeit.
+    """Risikokennwert 1 - Tage ohne Standard-AP, aber mit Arbeitsmöglichkeit.
 
-    Anzahl Tage pro Jahr (Mittel über Replikationen) mit nennenswerter
-    Einschränkung, d.h. an denen mehr als `threshold` (Standard 2%) der
-    Standard-AP-Bedarfsstunden dieses Tages (Sharing-Pool + Zugewiesen) keinen
-    Standardarbeitsplatz, aber noch eine Arbeitsmöglichkeit zur Verfügung haben.
+    Anzahl Tage pro Jahr mit nennenswerter Einschränkung, d.h. an denen mehr als
+    `threshold` (Standard 2%) der Standard-AP-Bedarfsstunden dieses Tages
+    (Sharing-Pool + Zugewiesen) keinen Standardarbeitsplatz, aber noch eine
+    Arbeitsmöglichkeit zur Verfügung haben.
 
     Parameters
     ----------
@@ -2113,15 +2191,22 @@ def compute_tage_ohne_standard_mit_arbeitsmoeglichkeit(
         Geplantes Angebot je Arbeitsplatztyp.
     threshold : float
         Anteil der Tagesbedarfsstunden, ab dem ein Tag als eingeschränkt gilt.
+    replication : int | None
+        Nur diese Replikation auswerten (z.B. der Bemessungslauf aus
+        `select_bemessungslauf`) - das Ergebnis ist dann die Tageszahl dieses
+        einen Laufs.
+    quantile : float | None
+        Statt des Mittels über die Läufe die Tageszahl, die mindestens dieser
+        Anteil der Läufe einhält (z.B. 0.9). ``None`` mittelt wie bisher.
     """
     if slot_totals_df.empty:
         return 0.0
     daily = _daily_ap_shortfall_shares(
-        slot_totals_df, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten
+        slot_totals_df, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten, replication
     )
-    n_reps = int(slot_totals_df["replication"].nunique())
-    return _avg_days_over_threshold(
-        daily, "share_arbeitsmoeglichkeit", threshold, n_reps
+    return _aggregate_days(
+        _days_over_threshold_je_lauf(daily, "share_arbeitsmoeglichkeit", threshold),
+        quantile,
     )
 
 
@@ -2131,24 +2216,311 @@ def compute_tage_ohne_standard_und_arbeitsmoeglichkeit(
     zugewiesen_ap: float,
     arbeitsmoeglichkeiten: float,
     threshold: float = 0.02,
+    replication: Optional[int] = None,
+    quantile: Optional[float] = None,
 ) -> float:
-    """Risikokennwert 3 - Tage ohne Alternative zum Sekundärarbeitsplatz.
+    """Risikokennwert 2 - Tage ohne Alternative zum Sekundärarbeitsplatz.
 
-    Anzahl Tage pro Jahr (Mittel über Replikationen) mit nennenswerter
-    Einschränkung, d.h. an denen mehr als `threshold` (Standard 2%) der
-    Standard-AP-Bedarfsstunden dieses Tages weder einen Standardarbeitsplatz noch
-    eine Arbeitsmöglichkeit, sondern nur noch einen Sekundärarbeitsplatz zur
-    Verfügung haben.
+    Anzahl Tage pro Jahr mit nennenswerter Einschränkung, d.h. an denen mehr als
+    `threshold` (Standard 2%) der Standard-AP-Bedarfsstunden dieses Tages weder
+    einen Standardarbeitsplatz noch eine Arbeitsmöglichkeit, sondern nur noch
+    einen Sekundärarbeitsplatz zur Verfügung haben.
 
     Parameter wie in `compute_tage_ohne_standard_mit_arbeitsmoeglichkeit`.
     """
     if slot_totals_df.empty:
         return 0.0
     daily = _daily_ap_shortfall_shares(
-        slot_totals_df, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten
+        slot_totals_df, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten, replication
     )
-    n_reps = int(slot_totals_df["replication"].nunique())
-    return _avg_days_over_threshold(daily, "share_sekundaer", threshold, n_reps)
+    return _aggregate_days(
+        _days_over_threshold_je_lauf(daily, "share_sekundaer", threshold), quantile
+    )
+
+
+# -------------------------------------------------
+# Empfehlung: minimale Anzahl Arbeitsplätze
+# -------------------------------------------------
+
+
+@dataclass
+class _DemandGrid:
+    """Slot-Bedarf mit Tages- und Laufindex - Rechenbasis der Empfehlung.
+
+    Attributes
+    ----------
+    demand : np.ndarray
+        Einzel-AP-Bedarf je Slot (Sharing-Pool + zugewiesene Plätze).
+    day_codes : np.ndarray
+        Laufende Tagesnummer je Slot, passend zu `demand`.
+    n_days : int
+        Anzahl Tage (über alle enthaltenen Replikationen).
+    bedarf_h : np.ndarray
+        Bedarfs-Personenstunden je Tag.
+    rep_of_day : np.ndarray
+        Laufnummer (0..n_reps-1) je Tag - trennt die Tageszahlen nach Lauf.
+    n_reps : int
+        Anzahl enthaltener Replikationen.
+    """
+
+    demand: np.ndarray
+    day_codes: np.ndarray
+    n_days: int
+    bedarf_h: np.ndarray
+    rep_of_day: np.ndarray
+    n_reps: int
+
+
+def _demand_grid(
+    slot_totals_df: pd.DataFrame, replication: Optional[int] = None
+) -> _DemandGrid:
+    """Baut das `_DemandGrid` aus den Slot-Summen.
+
+    Einmal gebaut, kostet jede Auswertung eines Angebots nur noch zwei
+    `np.bincount` - die Suche nach der minimalen Platzzahl kann daher viele
+    Kandidaten durchprobieren, ohne die Slot-Tabelle erneut zu gruppieren.
+    """
+    df = _filter_replication(slot_totals_df, replication)
+    demand = df["einzel_ap"].to_numpy(dtype=float) + df["einzel_ap_fixed"].to_numpy(
+        dtype=float
+    )
+    if demand.size == 0:
+        return _DemandGrid(
+            demand, np.zeros(0, dtype=int), 0, np.zeros(0), np.zeros(0, dtype=int), 1
+        )
+    day_codes = df.groupby(["replication", "date"], sort=False).ngroup().to_numpy()
+    n_days = int(day_codes.max()) + 1
+    bedarf_h = np.bincount(day_codes, weights=demand * SLOT_LEN_HOURS, minlength=n_days)
+    # Alle Slots eines Tages gehören zum selben Lauf - eine Zuweisung je Slot
+    # genügt, um je Tag die Laufnummer zu kennen.
+    rep_codes, reps = pd.factorize(df["replication"])
+    rep_of_day = np.zeros(n_days, dtype=int)
+    rep_of_day[day_codes] = rep_codes
+    return _DemandGrid(demand, day_codes, n_days, bedarf_h, rep_of_day, len(reps))
+
+
+def _days_over_je_lauf(
+    grid: _DemandGrid, hours_per_slot: np.ndarray, threshold: float
+) -> np.ndarray:
+    """Tage je Lauf, an denen `hours_per_slot` mehr als `threshold` des Bedarfs ausmacht."""
+    per_day = np.bincount(grid.day_codes, weights=hours_per_slot, minlength=grid.n_days)
+    share = np.divide(
+        per_day, grid.bedarf_h, out=np.zeros_like(per_day), where=grid.bedarf_h > 0
+    )
+    return np.bincount(
+        grid.rep_of_day[share > threshold], minlength=grid.n_reps
+    ).astype(float)
+
+
+def _tage_ohne_standard_je_lauf(
+    grid: _DemandGrid,
+    standard_ap: float,
+    arbeitsmoeglichkeiten: float,
+    threshold: float,
+) -> np.ndarray:
+    """Risikokennwert 1 je Lauf auf dem `_DemandGrid`.
+
+    Fällt in `standard_ap`, steigt aber in `arbeitsmoeglichkeiten`: zusätzliche
+    Arbeitsmöglichkeiten fangen Stunden auf, die sonst auf einen Sekundär-AP
+    ausweichen müssten - und zählen dann hier.
+    """
+    shortfall = np.clip(grid.demand - standard_ap, 0.0, None)
+    covered = np.minimum(shortfall, arbeitsmoeglichkeiten)
+    return _days_over_je_lauf(grid, covered * SLOT_LEN_HOURS, threshold)
+
+
+def _tage_ohne_alternative_je_lauf(
+    grid: _DemandGrid, gesamt_ap: float, threshold: float
+) -> np.ndarray:
+    """Risikokennwert 2 je Lauf auf dem `_DemandGrid`.
+
+    Hängt nur von der Summe aus Standard-APs und Arbeitsmöglichkeiten ab und
+    fällt monoton in dieser Summe.
+    """
+    rest = np.clip(grid.demand - gesamt_ap, 0.0, None)
+    return _days_over_je_lauf(grid, rest * SLOT_LEN_HOURS, threshold)
+
+
+def _smallest_supply(predicate, upper: int) -> int:
+    """Kleinstes ganzzahliges Angebot in [0, `upper`], das `predicate` erfüllt.
+
+    `predicate` muss monoton sein (einmal erfüllt, bleibt es erfüllt) und bei
+    `upper` zutreffen; sonst wird `upper` zurückgegeben.
+    """
+    lo, hi = 0, max(upper, 0)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if predicate(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def compute_ap_empfehlung(
+    slot_totals_df: pd.DataFrame,
+    *,
+    zugewiesen_ap: int = 0,
+    replication: Optional[int] = None,
+    quantile: Optional[float] = 0.9,
+    threshold: float = 0.02,
+    max_tage_ohne_standard: float = 2.0,
+    max_tage_ohne_alternative: float = 0.0,
+    absoluter_jahrespeak: Optional[float] = None,
+    sensitivity_range: int = 2,
+) -> dict:
+    """Kleinste Anzahl Standard-APs und Arbeitsmöglichkeiten, die beide Vorgaben hält.
+
+    Gesucht ist das minimale Angebot, bei dem Risikokennwert 1 höchstens
+    `max_tage_ohne_standard` Tage und Risikokennwert 2 höchstens
+    `max_tage_ohne_alternative` Tage erreicht - vorrangig minimiert wird die Zahl
+    der Standard-APs.
+
+    Zwei Bemessungsgrundlagen stehen zur Wahl:
+
+    - **Quantil über alle Läufe** (Standard, ``quantile=0.9``): Die Vorgaben
+      müssen in mindestens diesem Anteil der Replikationen eingehalten sein. Das
+      Ergebnis hängt nicht davon ab, welcher einzelne Lauf zufällig auffällt, und
+      wird mit mehr Iterationen stabiler.
+    - **Einzelner Lauf** (``replication=...``, dann ``quantile=None``): rechnet
+      nur auf dieser Replikation, z.B. dem Bemessungslauf aus
+      `select_bemessungslauf`. Achtung: der Lauf mit dem höchsten Ø-Tagespeak ist
+      nicht zwingend der mit dem höchsten Platzbedarf - eine einzelne
+      Spitzenwoche macht noch kein anspruchsvolles Jahr.
+
+    Das Verfahren nutzt zwei Eigenschaften der Kennwerte (siehe
+    `_daily_ap_shortfall_shares`):
+
+    1. Risikokennwert 2 hängt nur von der **Summe** ``standard_ap +
+       arbeitsmoeglichkeiten`` ab und fällt monoton darin. Die kleinste zulässige
+       Summe ``gesamt_ap`` lässt sich daher direkt per Binärsuche bestimmen.
+    2. Zu jedem ``standard_ap`` ist ``arbeitsmoeglichkeiten = gesamt_ap -
+       standard_ap`` optimal: weniger verletzt Kennwert 2, mehr verschlechtert
+       Kennwert 1. Entlang dieser Geraden fällt Kennwert 1 monoton in
+       ``standard_ap``, also genügt eine zweite Binärsuche.
+
+    Beides bleibt im Quantil-Modus gültig: `_quantil_wert` ist ohne Interpolation
+    definiert, damit "Quantil <= Grenze" gleichbedeutend ist mit "mindestens
+    `quantile` der Läufe halten die Grenze ein" - und diese Bedingung erbt die
+    Monotonie der einzelnen Läufe.
+
+    Eine Lösung existiert immer: bei ``standard_ap = gesamt_ap`` ist
+    ``arbeitsmoeglichkeiten = 0`` und Risikokennwert 1 damit 0.
+
+    Parameters
+    ----------
+    slot_totals_df : DataFrame
+        Slot-Summen aus ``run_simulation(..., return_slot_totals=True)``.
+    zugewiesen_ap : int
+        Fest zugewiesene Arbeitsplätze. Sie sind durch die Profile vorgegeben und
+        keine freie Grösse; minimiert wird nur der Sharing-Pool (`shared_ap`).
+    replication : int | None
+        Auf diese eine Replikation einschränken. Nur zusammen mit
+        ``quantile=None`` sinnvoll.
+    quantile : float | None
+        Anteil der Läufe, der die Vorgaben einhalten muss. ``None`` mittelt über
+        die enthaltenen Läufe.
+    threshold : float
+        Anteil der Tagesbedarfsstunden, ab dem ein Tag als eingeschränkt gilt.
+    max_tage_ohne_standard, max_tage_ohne_alternative : float
+        Zulässige Tageszahl für Risikokennwert 1 bzw. 2.
+    absoluter_jahrespeak : float | None
+        Peak, den die Sekundärarbeitsplätze noch auffangen sollen - z.B. der
+        ``max_daily_peak`` aus `compute_tagespeak_stats`, damit
+        `compute_reserve_am_jahrespeak` nicht negativ wird. ``None`` nimmt den
+        Spitzenbedarf der ausgewerteten Läufe.
+    sensitivity_range : int
+        Wie viele Plätze ober- und unterhalb der Empfehlung die Sensitivitäts-
+        tabelle zeigt.
+
+    Returns
+    -------
+    dict
+        ``shared_ap``, ``zugewiesen_ap``, ``standard_ap``,
+        ``arbeitsmoeglichkeiten``, ``gesamt_ap``, ``sekundaer_ap``, die beiden
+        erreichten Kennwerte (``tage_ohne_standard``, ``tage_ohne_alternative``),
+        die Bemessungsgrundlage (``replication``, ``quantile``, ``n_laeufe``)
+        sowie ``sensitivity`` - je eine Zeile pro Variante der Standard-AP-Zahl
+        bei unveränderten Arbeitsmöglichkeiten.
+    """
+    zugewiesen_ap = int(zugewiesen_ap)
+    grid = _demand_grid(slot_totals_df, replication)
+    basis = {"replication": replication, "quantile": quantile, "n_laeufe": grid.n_reps}
+    if grid.n_days == 0:
+        return {
+            **basis,
+            "shared_ap": 0,
+            "zugewiesen_ap": zugewiesen_ap,
+            "standard_ap": zugewiesen_ap,
+            "arbeitsmoeglichkeiten": 0,
+            "gesamt_ap": zugewiesen_ap,
+            "sekundaer_ap": 0,
+            "tage_ohne_standard": 0.0,
+            "tage_ohne_alternative": 0.0,
+            "sensitivity": [],
+        }
+
+    def rk1(standard_ap: float, arbeitsmoeglichkeiten: float) -> float:
+        return _aggregate_days(
+            _tage_ohne_standard_je_lauf(
+                grid, standard_ap, arbeitsmoeglichkeiten, threshold
+            ),
+            quantile,
+        )
+
+    def rk2(gesamt_ap: float) -> float:
+        return _aggregate_days(
+            _tage_ohne_alternative_je_lauf(grid, gesamt_ap, threshold), quantile
+        )
+
+    upper = int(np.ceil(grid.demand.max()))
+
+    # 1) Kleinste Gesamtzahl (Standard + Arbeitsmöglichkeiten) für Kennwert 2
+    gesamt_ap = _smallest_supply(lambda t: rk2(t) <= max_tage_ohne_alternative, upper)
+
+    # 2) Davon so wenig wie möglich als Standard-AP, ohne Kennwert 1 zu reissen
+    standard_ap = _smallest_supply(
+        lambda s: rk1(s, gesamt_ap - s) <= max_tage_ohne_standard, gesamt_ap
+    )
+    # Zugewiesene Plätze sind gesetzt und können nicht unterschritten werden
+    standard_ap = max(standard_ap, zugewiesen_ap)
+    arbeitsmoeglichkeiten = max(gesamt_ap - standard_ap, 0)
+
+    peak = (
+        float(grid.demand.max())
+        if absoluter_jahrespeak is None
+        else float(absoluter_jahrespeak)
+    )
+    sekundaer_ap = max(int(np.ceil(peak)) - standard_ap - arbeitsmoeglichkeiten, 0)
+
+    sensitivity = []
+    for delta in range(-sensitivity_range, sensitivity_range + 1):
+        variante = standard_ap + delta
+        if variante < zugewiesen_ap:
+            continue
+        sensitivity.append(
+            {
+                "standard_ap": variante,
+                "shared_ap": variante - zugewiesen_ap,
+                "arbeitsmoeglichkeiten": arbeitsmoeglichkeiten,
+                "tage_ohne_standard": rk1(variante, arbeitsmoeglichkeiten),
+                "tage_ohne_alternative": rk2(variante + arbeitsmoeglichkeiten),
+                "empfehlung": delta == 0,
+            }
+        )
+
+    return {
+        **basis,
+        "shared_ap": standard_ap - zugewiesen_ap,
+        "zugewiesen_ap": zugewiesen_ap,
+        "standard_ap": standard_ap,
+        "arbeitsmoeglichkeiten": arbeitsmoeglichkeiten,
+        "gesamt_ap": standard_ap + arbeitsmoeglichkeiten,
+        "sekundaer_ap": sekundaer_ap,
+        "tage_ohne_standard": rk1(standard_ap, arbeitsmoeglichkeiten),
+        "tage_ohne_alternative": rk2(standard_ap + arbeitsmoeglichkeiten),
+        "sensitivity": sensitivity,
+    }
 
 
 def plot_meetingrooms(all_meetings: pd.DataFrame, size: str):

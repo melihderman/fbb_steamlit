@@ -37,7 +37,14 @@ streamlit run streamlit_app.py
 Alle Eingaben stehen in der Sidebar; **Run Simulation** startet den Lauf. Die
 Folge-Eingaben unter *Standardarbeitsplätze* und die *Risikokennwerte* rechnen
 anschliessend auf dem gespeicherten Ergebnis weiter – wer dort Zahlen anpasst,
-löst **keine** neue Simulation aus.
+löst **keine** neue Simulation aus. Dasselbe gilt für die *Risikovorgaben* in der
+Sidebar (Schwelle je Tag, zulässige Tage je Kennwert, Bemessungsgrundlage).
+
+Die vier Felder unter *Standardarbeitsplätze* sind mit der berechneten
+**Empfehlung** vorbelegt (siehe unten) und danach frei überschreibbar; die
+Risikokennwerte rechnen live mit. *Empfehlung übernehmen* stellt die Vorgabewerte
+wieder her – automatisch passiert das nur, wenn eine neue Simulation läuft oder
+sich die Risikovorgaben ändern.
 
 ### Als Bibliothek
 
@@ -142,6 +149,7 @@ Gleicher `seed` und gleiche Parameter ergeben identische Ergebnisse.
 | `compute_meetingroom_stats` | Dieselben Kennzahlen je Meetingraum-Grössenklasse |
 | `plot_tagespeak`, `plot_meetingrooms` | Bedarf je Abdeckungsquantil (5%…100%) als Balkendiagramm |
 | `compute_required_rooms` | Benötigte Räume als Maximum gleichzeitiger Meetings je Gruppe |
+| `select_bemessungslauf` | Replikation mit dem höchsten Ø-Tagespeak – optionale Bemessungsgrundlage, siehe unten |
 | `build_room_occupancy_slots` | 30-Minuten-Belegungsraster je Raum (für Detailanalysen) |
 
 ### Risikokennwerte
@@ -152,8 +160,72 @@ Sie vergleichen das **geplante Angebot** (im Dashboard unter
 | Funktion | Ergebnis |
 | --- | --- |
 | `compute_reserve_am_jahrespeak` | Freie Einzel-APs beim absoluten Jahrespeak; positiv = Reserve, negativ = Überlastung |
-| `compute_tage_ohne_standard_mit_arbeitsmoeglichkeit` | Tage pro Jahr, an denen >2% der Bedarfsstunden nur auf eine Arbeitsmöglichkeit ausweichen können |
-| `compute_tage_ohne_standard_und_arbeitsmoeglichkeit` | Tage pro Jahr, an denen >2% der Bedarfsstunden nur noch einen Sekundärarbeitsplatz haben |
+| `compute_tage_ohne_standard_mit_arbeitsmoeglichkeit` | **Risikokennwert 1** – Tage pro Jahr, an denen >2% der Bedarfsstunden nur auf eine Arbeitsmöglichkeit ausweichen können |
+| `compute_tage_ohne_standard_und_arbeitsmoeglichkeit` | **Risikokennwert 2** – Tage pro Jahr, an denen >2% der Bedarfsstunden nur noch einen Sekundärarbeitsplatz haben |
+
+Beide Tages-Kennwerte mitteln standardmässig über alle Replikationen. `quantile=`
+liefert stattdessen die Tageszahl, die mindestens dieser Anteil der Läufe
+einhält; `replication=` schränkt auf eine einzelne Replikation ein. Im Dashboard
+rechnen sie immer auf derselben Grundlage wie die Empfehlung, damit die
+angezeigten Tageszahlen zur ausgewiesenen Empfehlung passen.
+
+### Empfehlung
+
+`compute_ap_empfehlung` dreht die Kennwerte um: Statt ein Angebot zu bewerten,
+sucht es das **kleinste** Angebot, das beide Vorgaben einhält (Standard:
+Risikokennwert 1 höchstens 2 Tage, Risikokennwert 2 keinen Tag). Vorrangig
+minimiert wird die Zahl der Standardarbeitsplätze.
+
+```python
+from fbb_simulation import compute_ap_empfehlung
+
+compute_ap_empfehlung(slot_totals, zugewiesen_ap=8, quantile=0.9)
+# -> {"shared_ap": 34, "zugewiesen_ap": 8, "arbeitsmoeglichkeiten": 2, ...}
+```
+
+#### Bemessungsgrundlage
+
+`quantile=0.9` (Standard) verlangt, dass die Vorgaben in mindestens 90% der
+Replikationen eingehalten sind. Das ist konservativ, hängt aber nicht davon ab,
+welcher einzelne Lauf zufällig auffällt, und wird mit mehr Iterationen stabiler
+statt extremer.
+
+Die Alternative `replication=<n>, quantile=None` rechnet auf einem einzelnen Lauf
+– etwa dem aus `select_bemessungslauf`, der Replikation mit dem höchsten
+durchschnittlichen Tagespeak. **Vorsicht:** Dieser Lauf ist nicht zwingend der
+mit dem höchsten Platzbedarf. Der Ø-Tagespeak wird von *einer* Kalenderwoche
+entschieden, die Risikokennwerte zählen dagegen Tage über das ganze Jahr – ein
+Lauf mit einer Ausreisserwoche, aber sonst ruhigem Jahr, schneidet bei den
+Kennwerten gut ab. In einem Beispiellauf brauchte der so gewählte Lauf 37
+Standard-APs, der anspruchsvollste Lauf derselben Simulation aber 41.
+
+#### Wie gesucht wird
+
+Zwei Eigenschaften der Kennwerte machen das billig – kein Raster über zwei
+Dimensionen, sondern zwei Binärsuchen:
+
+1. Risikokennwert 2 hängt nur von der **Summe** aus Standard-APs und
+   Arbeitsmöglichkeiten ab und fällt monoton darin. Die kleinste zulässige Summe
+   steht damit direkt fest.
+2. Zu jeder Zahl Standard-APs ist die Differenz zu dieser Summe die optimale Zahl
+   Arbeitsmöglichkeiten: weniger verletzt Kennwert 2, mehr verschlechtert
+   Kennwert 1 – denn zusätzliche Arbeitsmöglichkeiten fangen genau die Stunden
+   auf, die sonst auf einen Sekundär-AP ausweichen, und zählen dann in Kennwert 1.
+   Entlang dieser Geraden fällt Kennwert 1 monoton in der Zahl der Standard-APs.
+
+Im Quantil-Modus bleibt beides gültig, weil `_quantil_wert` ohne Interpolation
+definiert ist: „Quantil ≤ Grenze“ ist dort gleichbedeutend mit „mindestens
+`quantile` der Läufe halten die Grenze ein“ – und diese Bedingung erbt die
+Monotonie der einzelnen Läufe.
+
+Eine Lösung existiert immer (bei null Arbeitsmöglichkeiten ist Kennwert 1 null).
+Das Optimum liegt per Konstruktion an der Kante – `sensitivity` im Ergebnis zeigt
+daher beide Kennwerte für ein paar Plätze mehr und weniger.
+
+Die fest **zugewiesenen** Plätze stammen aus den Profilen und sind keine freie
+Grösse; minimiert wird nur der Sharing-Pool. `absoluter_jahrespeak=` steuert
+zusätzlich die empfohlene Zahl Sekundärarbeitsplätze – mit dem `max_daily_peak`
+aus `compute_tagespeak_stats` wird `compute_reserve_am_jahrespeak` gerade null.
 
 ## Speicherbedarf
 
@@ -178,3 +250,4 @@ erzeugen bei gleichem Seed identische Ziehungen.
 | **Cleardesk** | Freigabe des Arbeitsplatzes während eines längeren Meetings |
 | **Tagespeak** | Maximale gleichzeitige Belegung an einem Tag |
 | **Replikation** | Ein Simulationsdurchlauf über den gesamten Zeitraum |
+| **Bemessungsgrundlage** | Worauf Empfehlung und Risikokennwerte rechnen: Quantil über alle Läufe (Standard) oder ein einzelner Lauf |

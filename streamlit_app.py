@@ -1,13 +1,20 @@
 """Streamlit-Dashboard für die Büro-Simulation aus `fbb_simulation`.
 
 Die Sidebar sammelt alle Eingaben (Simulationsparameter, Profile der
-Organisationseinheiten, Meeting-Verteilungen, Wochengewichte). "Run Simulation"
-startet `run_simulation` und legt das Ergebnis in `st.session_state` ab.
+Organisationseinheiten, Meeting-Verteilungen, Wochengewichte, Risikovorgaben).
+"Run Simulation" startet `run_simulation` und legt das Ergebnis in
+`st.session_state` ab.
 
 Der Ergebnisbereich rechnet ausschliesslich auf diesem gespeicherten Ergebnis.
-Die Folge-Eingaben (Anzahl Standardarbeitsplätze, Arbeitsmöglichkeiten,
-Sekundärarbeitsplätze) und die daraus abgeleiteten Risikokennwerte reagieren
-daher sofort, ohne die teure Simulation erneut laufen zu lassen.
+Die Empfehlung (`compute_ap_empfehlung`), die Folge-Eingaben (Anzahl Standard-
+arbeitsplätze, Arbeitsmöglichkeiten, Sekundärarbeitsplätze) und die daraus
+abgeleiteten Risikokennwerte reagieren daher sofort, ohne die teure Simulation
+erneut laufen zu lassen.
+
+Empfehlung und Risikokennwerte rechnen immer auf derselben Bemessungsgrundlage,
+damit die angezeigten Kennwerte zur ausgewiesenen Empfehlung passen: entweder auf
+einem Quantil über alle Läufe (Standard) oder auf einem einzelnen Lauf aus
+`select_bemessungslauf`. Umschaltbar in der Sidebar unter *Risikovorgaben*.
 
 Start:  streamlit run streamlit_app.py
 """
@@ -19,6 +26,7 @@ import streamlit as st
 
 from fbb_simulation import (
     build_week_weighting_from_weeks,
+    compute_ap_empfehlung,
     compute_meetingroom_stats,
     compute_reserve_am_jahrespeak,
     compute_tage_ohne_standard_mit_arbeitsmoeglichkeit,
@@ -28,6 +36,7 @@ from fbb_simulation import (
     plot_tagespeak,
     run_simulation,
     scale_week_weighting,
+    select_bemessungslauf,
 )
 
 st.set_page_config(page_title="Office Simulation Dashboard", layout="wide")
@@ -47,7 +56,26 @@ EMPLOYMENT_RATE_TOLERANCE = 0.05
 ROOM_ORDER = ("klein", "mittel", "gross")
 
 #: Anteil der Tagesbedarfsstunden, ab dem ein Tag als eingeschränkt gilt.
-RISK_THRESHOLD = 0.02
+DEFAULT_RISK_THRESHOLD = 0.02
+
+#: Allgemeine Empfehlung: zulässige Tage pro Jahr je Risikokennwert.
+DEFAULT_MAX_TAGE_OHNE_STANDARD = 2
+DEFAULT_MAX_TAGE_OHNE_ALTERNATIVE = 0
+
+#: Bemessungsgrundlage der Empfehlung.
+BASIS_QUANTIL = "Quantil über alle Läufe"
+BASIS_LAUF = "Einzelner Lauf (max. Ø-Tagespeak)"
+
+#: Anteil der Läufe, der die Vorgaben im Quantil-Modus einhalten muss.
+DEFAULT_EMPFEHLUNG_QUANTIL = 90
+
+#: Eingabefeld -> Schlüssel der Empfehlung aus `compute_ap_empfehlung`.
+AP_WIDGET_KEYS = {
+    "std_shared": "shared_ap",
+    "std_zugewiesen": "zugewiesen_ap",
+    "std_arbeitsmoeglichkeiten": "arbeitsmoeglichkeiten",
+    "std_sekundaer": "sekundaer_ap",
+}
 
 DEFAULT_START_DATE = date(2025, 1, 1)
 DEFAULT_END_DATE = date(2025, 12, 31)
@@ -121,7 +149,7 @@ DEFAULT_WEEK_SCALE = {
 DEFAULT_PROFILES = {
     "Abteilung_A": {
         "num_employees": 40,
-        "num_fixed_employees": 0,
+        "num_fixed_employees": 5,
         "employment_rate": 0.8,
         "office": 0.7,
         "meeting": 0.3,
@@ -130,7 +158,7 @@ DEFAULT_PROFILES = {
     },
     "Team_B": {
         "num_employees": 30,
-        "num_fixed_employees": 0,
+        "num_fixed_employees": 3,
         "employment_rate": 0.75,
         "office": 0.6,
         "meeting": 0.25,
@@ -139,7 +167,7 @@ DEFAULT_PROFILES = {
     },
     "Funktion_C": {
         "num_employees": 30,
-        "num_fixed_employees": 0,
+        "num_fixed_employees": 2,
         "employment_rate": 0.85,
         "office": 0.8,
         "meeting": 0.4,
@@ -288,6 +316,62 @@ min_cleardesk_hours = st.sidebar.slider("Cleardesk Hours", 0.5, 4.0, 2.0, 0.5)
 cut_off_quantile = st.sidebar.slider("Cut-off Quantile", 0.0, 0.5, 0.2, 0.05)
 
 # ---------------------------
+# Sidebar: Risikovorgaben
+# ---------------------------
+# Diese drei Werte definieren, was "nennenswerte Einschränkung" heisst und wie
+# viel davon zulässig ist. Sie steuern Empfehlung und Risikokennwerte gleicher-
+# massen - beides rechnet auf dem gespeicherten Ergebnis weiter.
+st.sidebar.header("Risikovorgaben")
+st.sidebar.caption("Wirkt sofort - löst keine neue Simulation aus.")
+risk_threshold = (
+    st.sidebar.slider(
+        "Nennenswerte Einschränkung ab (% der Tagesbedarfsstunden)",
+        0.0,
+        20.0,
+        DEFAULT_RISK_THRESHOLD * 100,
+        0.5,
+    )
+    / 100
+)
+max_tage_ohne_standard = st.sidebar.number_input(
+    "Max. Tage ohne Standard-AP (Risikokennwert 1)",
+    min_value=0,
+    max_value=260,
+    value=DEFAULT_MAX_TAGE_OHNE_STANDARD,
+    step=1,
+)
+max_tage_ohne_alternative = st.sidebar.number_input(
+    "Max. Tage ohne Arbeitsmöglichkeit (Risikokennwert 2)",
+    min_value=0,
+    max_value=260,
+    value=DEFAULT_MAX_TAGE_OHNE_ALTERNATIVE,
+    step=1,
+)
+empfehlung_basis = st.sidebar.radio(
+    "Basis der Empfehlung",
+    (BASIS_QUANTIL, BASIS_LAUF),
+    help=(
+        "Quantil: die Vorgaben müssen in mindestens diesem Anteil der Läufe "
+        "eingehalten sein - unabhängig davon, welcher einzelne Lauf zufällig "
+        "auffällt, und mit mehr Iterationen stabiler. Einzelner Lauf: nur die "
+        "Replikation mit dem höchsten Ø-Tagespeak. Achtung, das ist nicht "
+        "zwingend der Lauf mit dem höchsten Platzbedarf - eine einzelne "
+        "Spitzenwoche macht noch kein anspruchsvolles Jahr."
+    ),
+)
+empfehlung_quantil = (
+    st.sidebar.slider(
+        "… davon eingehalten von (% der Läufe)",
+        50,
+        100,
+        DEFAULT_EMPFEHLUNG_QUANTIL,
+        5,
+        disabled=empfehlung_basis != BASIS_QUANTIL,
+    )
+    / 100
+)
+
+# ---------------------------
 # Sidebar: Profile
 # ---------------------------
 st.sidebar.subheader("Profiles")
@@ -429,6 +513,9 @@ if st.sidebar.button("Run Simulation"):
                 for profile in profiles.values()
             ),
         }
+        # Zählt jeden Lauf mit; Teil der Empfehlungs-Signatur weiter unten und
+        # damit der Auslöser, die AP-Eingabefelder neu vorzubelegen.
+        st.session_state["sim_run_id"] = st.session_state.get("sim_run_id", 0) + 1
 
     except Exception as e:
         # Sichtbarer Fehler statt App-Abbruch
@@ -485,53 +572,119 @@ if "sim_results" in st.session_state:
             st.pyplot(plot_meetingrooms(all_meetings, size), clear_figure=True)
 
     # ---------------------------
+    # Empfehlung
+    # ---------------------------
+    # Die gewählte Basis gilt für Empfehlung UND Risikokennwerte, damit die
+    # angezeigten Tageszahlen zur ausgewiesenen Empfehlung passen.
+    bemessungslauf = select_bemessungslauf(
+        peaks_df,
+        cut_off_quantile=cut_off_quantile,
+        num_fixed_employees=total_fixed_employees,
+    )
+    if empfehlung_basis == BASIS_QUANTIL:
+        basis_replication, basis_quantil = None, empfehlung_quantil
+        basis_text = (
+            f"{empfehlung_quantil:.0%} der {iterations} Läufe halten die Vorgaben ein"
+        )
+    else:
+        basis_replication, basis_quantil = bemessungslauf, None
+        basis_text = f"einzelner Lauf (Replikation {bemessungslauf})"
+    empfehlung = compute_ap_empfehlung(
+        slot_totals,
+        zugewiesen_ap=total_fixed_employees,
+        replication=basis_replication,
+        quantile=basis_quantil,
+        threshold=risk_threshold,
+        max_tage_ohne_standard=max_tage_ohne_standard,
+        max_tage_ohne_alternative=max_tage_ohne_alternative,
+        absoluter_jahrespeak=tagespeak_stats["max_daily_peak"],
+    )
+
+    # ---------------------------
     # Standardarbeitsplätze (editierbare Folge-Eingaben nach der Simulation)
     # ---------------------------
     st.subheader("Standardarbeitsplätze")
+    st.caption(
+        f"Empfohlen ist die kleinste Platzzahl, bei der Risikokennwert 1 höchstens "
+        f"{max_tage_ohne_standard:.0f} und Risikokennwert 2 höchstens "
+        f"{max_tage_ohne_alternative:.0f} Tage erreicht - vorrangig minimiert werden "
+        f"die Standardarbeitsplätze. Basis: {basis_text}."
+    )
 
-    def _ap_input_row(label, help_text, suggested_value, key, note=None):
-        """Zeigt Label und Simulationsvorschlag links und ein Zahlenfeld rechts an."""
+    # Die Empfehlung ist Vorgabewert, nicht Zwang: sie wird nur neu gesetzt, wenn
+    # sich Simulation oder Risikovorgaben geändert haben (oder der Nutzer den
+    # Button drückt). Danach gehören die Felder dem Nutzer - `number_input` liest
+    # seinen Wert aus `st.session_state`, sobald der Key existiert.
+    empfehlung_signature = (
+        st.session_state.get("sim_run_id"),
+        cut_off_quantile,
+        risk_threshold,
+        max_tage_ohne_standard,
+        max_tage_ohne_alternative,
+        empfehlung_basis,
+        empfehlung_quantil,
+    )
+    if st.button(
+        "↺ Empfehlung übernehmen",
+        help="Setzt alle vier Felder zurück auf die berechnete Empfehlung.",
+    ):
+        st.session_state.pop("empfehlung_signature", None)
+    if st.session_state.get("empfehlung_signature") != empfehlung_signature:
+        st.session_state["empfehlung_signature"] = empfehlung_signature
+        for widget_key, empfehlung_key in AP_WIDGET_KEYS.items():
+            st.session_state[widget_key] = int(empfehlung[empfehlung_key])
+
+    def _ap_input_row(label, help_text, empfohlen, key, note=None):
+        """Zeigt Label und Empfehlung links und ein Zahlenfeld rechts an.
+
+        Der Wert lebt in ``st.session_state[key]``; `number_input` bekommt deshalb
+        bewusst kein `value` - sonst würde ein neu gesetzter Empfehlungswert
+        stillschweigend ignoriert, sobald der Key einmal existiert.
+        """
+        st.session_state.setdefault(key, int(empfohlen))
         c1, c2 = st.columns([3, 1])
         with c1:
             st.markdown(f"**{label}**", help=help_text)
-            st.caption(f"Simulationsvorschlag: {suggested_value:.0f}")
+            st.caption(f"Empfehlung: {empfohlen:.0f}")
             if note:
                 st.caption(note)
-        with c2:
-            return c2.number_input(
-                label,
-                min_value=0,
-                value=int(round(suggested_value)),
-                key=key,
-                label_visibility="collapsed",
-            )
+        return c2.number_input(
+            label,
+            min_value=0,
+            step=1,
+            key=key,
+            label_visibility="collapsed",
+        )
 
     shared_ap = _ap_input_row(
         "Shared",
-        "Anzahl geteilter Standardarbeitsplätze (Sharing-Pool). "
-        "Vorschlag aus dem Max. Ø-Tagespeak der Simulation.",
-        tagespeak_stats["max_avg_peak"],
+        "Anzahl geteilter Standardarbeitsplätze (Sharing-Pool). Die Empfehlung "
+        "minimiert genau diese Zahl, soweit die Risikovorgaben es zulassen.",
+        empfehlung["shared_ap"],
         "std_shared",
     )
     zugewiesen_ap = _ap_input_row(
         "Zugewiesen",
-        "Anzahl fest zugewiesener (fixer) Arbeitsplätze, kein Sharing. "
-        "Vorschlag aus den Fix-AP-Angaben der Profile.",
-        total_fixed_employees,
+        "Anzahl fest zugewiesener (fixer) Arbeitsplätze, kein Sharing. Durch die "
+        "Fix-AP-Angaben der Profile vorgegeben und daher keine freie Grösse.",
+        empfehlung["zugewiesen_ap"],
         "std_zugewiesen",
     )
     arbeitsmoeglichkeiten = _ap_input_row(
         "Arbeitsmöglichkeiten",
         "Zusätzliche flexible Arbeitsmöglichkeiten (z.B. Touchdown, Fokusräume, "
-        "Lounge) – nicht Teil der Simulation, manuell zu planen.",
-        0,
+        "Lounge). Sie fangen Bedarf auf, den die Standardarbeitsplätze nicht "
+        "decken - und verbessern damit Risikokennwert 2, verschlechtern aber "
+        "Risikokennwert 1.",
+        empfehlung["arbeitsmoeglichkeiten"],
         "std_arbeitsmoeglichkeiten",
     )
     sekundaer_ap = _ap_input_row(
         "Sekundärarbeitsplätze",
-        "Arbeitsplätze in anderen Flächentypen (z.B. Cafeteria, Lounge) – "
-        "nicht Teil der Simulation, manuell zu planen.",
-        0,
+        "Arbeitsplätze in anderen Flächentypen (z.B. Cafeteria, Lounge). Die "
+        "Empfehlung wählt so viele, dass der absolute Jahrespeak gerade noch "
+        "gedeckt ist.",
+        empfehlung["sekundaer_ap"],
         "std_sekundaer",
         note="m²-Bedarf in anderen Flächentypen enthalten",
     )
@@ -540,6 +693,7 @@ if "sim_results" in st.session_state:
     # Risikokennwerte
     # ---------------------------
     st.subheader("Risikokennwerte")
+    st.caption(f"Bemessungsgrundlage: {basis_text}.")
 
     reserve = compute_reserve_am_jahrespeak(
         tagespeak_stats["max_daily_peak"],
@@ -548,19 +702,28 @@ if "sim_results" in st.session_state:
         arbeitsmoeglichkeiten,
         sekundaer_ap,
     )
+    ap_args = (slot_totals, shared_ap, zugewiesen_ap, arbeitsmoeglichkeiten)
     tage_mit_arbeitsmoeglichkeit = compute_tage_ohne_standard_mit_arbeitsmoeglichkeit(
-        slot_totals,
-        shared_ap,
-        zugewiesen_ap,
-        arbeitsmoeglichkeiten,
-        threshold=RISK_THRESHOLD,
+        *ap_args,
+        threshold=risk_threshold,
+        replication=basis_replication,
+        quantile=basis_quantil,
     )
     tage_mit_sekundaer = compute_tage_ohne_standard_und_arbeitsmoeglichkeit(
-        slot_totals,
-        shared_ap,
-        zugewiesen_ap,
-        arbeitsmoeglichkeiten,
-        threshold=RISK_THRESHOLD,
+        *ap_args,
+        threshold=risk_threshold,
+        replication=basis_replication,
+        quantile=basis_quantil,
+    )
+    # Mittel über alle Replikationen - nur zur Einordnung, wie weit die gewählte
+    # Bemessungsgrundlage über einem durchschnittlichen Jahr liegt.
+    tage_mit_arbeitsmoeglichkeit_avg = (
+        compute_tage_ohne_standard_mit_arbeitsmoeglichkeit(
+            *ap_args, threshold=risk_threshold
+        )
+    )
+    tage_mit_sekundaer_avg = compute_tage_ohne_standard_und_arbeitsmoeglichkeit(
+        *ap_args, threshold=risk_threshold
     )
 
     st.metric(
@@ -573,28 +736,57 @@ if "sim_results" in st.session_state:
         ),
     )
 
-    threshold_pct = f"{RISK_THRESHOLD:.0%}"
-    c1, c2 = st.columns(2)
-    c1.markdown(
-        "**Personenstunden ohne Standard-AP, aber mit Arbeitsmöglichkeit**",
-        help=(
-            "Anzahl Tage pro Jahr (Ø über Replikationen) mit nennenswerter "
-            f"Einschränkung: an mehr als {threshold_pct} der Einzel-AP-Bedarfsstunden "
-            "dieses Tages ist kein Standardarbeitsplatz, aber eine "
-            "Arbeitsmöglichkeit verfügbar."
-        ),
-    )
-    c1.caption("Anzahl Tage pro Jahr mit nennenswerter Einschränkung")
-    c1.metric(" ", f"{tage_mit_arbeitsmoeglichkeit:.0f}", label_visibility="collapsed")
+    def _risk_metric(col, title, help_text, wert, grenze, mittel):
+        """Ein Risikokennwert mit Vorgabe-Abgleich und Mittel über alle Läufe."""
+        col.markdown(f"**{title}**", help=help_text)
+        col.caption("Anzahl Tage pro Jahr mit nennenswerter Einschränkung")
+        col.metric(" ", f"{wert:.0f}", label_visibility="collapsed")
+        col.caption(
+            f"{'✅' if wert <= grenze else '⚠️'} Vorgabe: max. {grenze:.0f} Tage"
+            f" · Ø über alle Läufe: {mittel:.1f}"
+        )
 
-    c2.markdown(
-        "**Personenstunden ohne Alternative zur Nutzung eines Sekundär-APs**",
-        help=(
-            "Anzahl Tage pro Jahr (Ø über Replikationen) mit nennenswerter "
-            f"Einschränkung: an mehr als {threshold_pct} der Einzel-AP-Bedarfsstunden "
-            "dieses Tages ist weder ein Standardarbeitsplatz noch eine "
-            "Arbeitsmöglichkeit, aber ein Sekundärarbeitsplatz verfügbar."
-        ),
+    threshold_pct = f"{risk_threshold:.1%}"
+    c1, c2 = st.columns(2)
+    _risk_metric(
+        c1,
+        "Personenstunden ohne Standard-AP, aber mit Arbeitsmöglichkeit",
+        "Anzahl Tage pro Jahr mit nennenswerter Einschränkung: an mehr als "
+        f"{threshold_pct} der Einzel-AP-Bedarfsstunden dieses Tages ist kein "
+        "Standardarbeitsplatz, aber eine Arbeitsmöglichkeit verfügbar.",
+        tage_mit_arbeitsmoeglichkeit,
+        max_tage_ohne_standard,
+        tage_mit_arbeitsmoeglichkeit_avg,
     )
-    c2.caption("Anzahl Tage pro Jahr mit nennenswerter Einschränkung")
-    c2.metric(" ", f"{tage_mit_sekundaer:.0f}", label_visibility="collapsed")
+    _risk_metric(
+        c2,
+        "Personenstunden ohne Alternative zur Nutzung eines Sekundär-APs",
+        "Anzahl Tage pro Jahr mit nennenswerter Einschränkung: an mehr als "
+        f"{threshold_pct} der Einzel-AP-Bedarfsstunden dieses Tages ist weder ein "
+        "Standardarbeitsplatz noch eine Arbeitsmöglichkeit, aber ein "
+        "Sekundärarbeitsplatz verfügbar.",
+        tage_mit_sekundaer,
+        max_tage_ohne_alternative,
+        tage_mit_sekundaer_avg,
+    )
+
+    with st.expander("Sensitivität der Standardarbeitsplätze"):
+        st.caption(
+            "Risikokennwerte auf der gewählten Bemessungsgrundlage, wenn die "
+            "Standardarbeitsplätze um wenige Plätze von der Empfehlung abweichen "
+            "(Arbeitsmöglichkeiten unverändert auf dem empfohlenen Wert)."
+        )
+        st.dataframe(
+            pd.DataFrame(empfehlung["sensitivity"]).rename(
+                columns={
+                    "standard_ap": "Standard-AP",
+                    "shared_ap": "davon Shared",
+                    "arbeitsmoeglichkeiten": "Arbeitsmöglichkeiten",
+                    "tage_ohne_standard": "Tage Risikokennwert 1",
+                    "tage_ohne_alternative": "Tage Risikokennwert 2",
+                    "empfehlung": "Empfehlung",
+                }
+            ),
+            hide_index=True,
+            width="stretch",
+        )
