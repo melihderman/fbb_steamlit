@@ -560,14 +560,18 @@ def generate_meetings(
     start_vals: np.ndarray,
     start_probs: np.ndarray,
     *,
-    max_draws: int = 100,
+    batch_draws: int = 100,
+    max_batches: int = 1000,
 ) -> np.ndarray:
     """Zieht die Meetings eines Tages, bis das Personenstunden-Budget ausgeschöpft ist.
 
-    Die Meetings werden in einem Zug gezogen (`max_draws`), Meetings über 17:00
-    hinaus werden verworfen, und vom Rest wird bis einschliesslich des ersten
-    Meetings behalten, das `total_hours` überschreitet (so wird das Budget nicht
-    systematisch unterschritten).
+    Die Meetings werden blockweise gezogen (je `batch_draws`), Meetings über 17:00
+    hinaus werden verworfen. Reicht ein Block nicht, um `total_hours` zu
+    überschreiten (grosse Einheiten), wird nachgezogen - es gibt also keine feste
+    Obergrenze der Meetings je Tag. Vom Ergebnis wird bis einschliesslich des
+    ersten Meetings behalten, das `total_hours` überschreitet (so wird das Budget
+    nicht systematisch unterschritten). Genügt der erste Block, ist das Ergebnis
+    identisch zur früheren Einzelziehung.
 
     Returns
     -------
@@ -577,18 +581,23 @@ def generate_meetings(
     if total_hours <= 0:
         return np.empty((0, 5), dtype=float)
 
-    sizes = rng.choice(size_vals, size=max_draws, p=size_probs)
-    durations = rng.choice(dur_vals, size=max_draws, p=dur_probs)
-    starts = rng.choice(start_vals, size=max_draws, p=start_probs)
+    chunks = []
+    drawn_hours = 0.0
+    for _ in range(max_batches):
+        sizes = rng.choice(size_vals, size=batch_draws, p=size_probs)
+        durations = rng.choice(dur_vals, size=batch_draws, p=dur_probs)
+        starts = rng.choice(start_vals, size=batch_draws, p=start_probs)
+        valid = starts + durations <= 17.0
+        chunk = (sizes[valid], durations[valid], starts[valid])
+        chunks.append(chunk)
+        drawn_hours += float(np.sum(chunk[0] * chunk[1]))
+        if drawn_hours > total_hours:
+            break
 
+    sizes = np.concatenate([c[0] for c in chunks])
+    durations = np.concatenate([c[1] for c in chunks])
+    starts = np.concatenate([c[2] for c in chunks])
     ends = starts + durations
-    valid = ends <= 17.0
-    sizes, durations, starts, ends = (
-        sizes[valid],
-        durations[valid],
-        starts[valid],
-        ends[valid],
-    )
     if sizes.size == 0:
         return np.empty((0, 5), dtype=float)
 
@@ -1315,7 +1324,6 @@ def _simulate_unit(
             dists.dur_probs,
             dists.start_vals,
             dists.start_probs,
-            max_draws=100,
         )
         if meetings.size == 0:
             continue
