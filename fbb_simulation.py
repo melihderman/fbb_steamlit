@@ -1453,6 +1453,8 @@ def run_simulation(
     min_cleardesk_slots = int(round(min_cleardesk_hours / SLOT_LEN_HOURS))
     # Zeitraster ändert sich nie zwischen Einheiten/Tagen/Iterationen -> einmal bauen
     time_to_idx = {float(t): i for i, t in enumerate(TIMES_DAY)}
+    # Tagesende (17:00) als exklusives Slot-Ende, sonst fallen Meetings bis 17:00 weg
+    time_to_idx[float(TIMES_DAY[-1]) + SLOT_LEN_HOURS] = len(TIMES_DAY)
 
     peaks_list: List[pd.DataFrame] = []
     slot_totals_list: List[pd.DataFrame] = []
@@ -1642,6 +1644,8 @@ def run_simulation_alldata(
     next_meeting_id = 0
     min_cleardesk_slots = int(round(min_cleardesk_hours / SLOT_LEN_HOURS))
     time_to_idx = {float(t): i for i, t in enumerate(TIMES_DAY)}
+    # Tagesende (17:00) als exklusives Slot-Ende, sonst fallen Meetings bis 17:00 weg
+    time_to_idx[float(TIMES_DAY[-1]) + SLOT_LEN_HOURS] = len(TIMES_DAY)
 
     final_cols: Dict[str, List[np.ndarray]] = {
         "replication": [],
@@ -2036,7 +2040,8 @@ def compute_meetingroom_stats(all_meetings: pd.DataFrame, size: str) -> dict:
     dict
         - ``max_daily_peak``: maximaler Tagespeak
         - ``max_avg_peak``: maximaler durchschnittlicher Tagespeak
-        - ``mean_avg_peak``: durchschnittlicher Tagespeak über alle Replikationen
+        - ``mean_avg_peak``: Median der durchschnittlichen Tagespeaks (wie bei
+          den Einzelarbeitsplätzen)
 
         Alle Werte 0.0, wenn keine Meetings dieser Klasse existieren.
     """
@@ -2046,7 +2051,7 @@ def compute_meetingroom_stats(all_meetings: pd.DataFrame, size: str) -> dict:
     return {
         "max_daily_peak": float(daily_peaks.max()),
         "max_avg_peak": float(avg_peaks_per_rep.max()),
-        "mean_avg_peak": float(avg_peaks_per_rep.mean()),
+        "mean_avg_peak": float(avg_peaks_per_rep.median()),
     }
 
 
@@ -2095,10 +2100,11 @@ def _daily_ap_shortfall_shares(
     """Anteil ungedeckter Standard-AP-Bedarfsstunden je Tag.
 
     Pro (replication, weekNumber, date) wird der Anteil der
-    Standard-AP-Bedarfsstunden (Sharing-Pool + zugewiesene/fixe Arbeitsplätze
-    zusammen) ermittelt, der nicht durch das Standard-AP-Angebot (Shared +
-    Zugewiesen) gedeckt ist - aufgeteilt in "noch durch eine Arbeitsmöglichkeit
-    gedeckt" und "auch das nicht" (nur noch Sekundär-AP verfügbar).
+    Einzel-AP-Bedarfsstunden (Sharing-Pool + anwesende Personen mit zugewiesenem
+    Platz) ermittelt, der keinen Standard-AP findet - aufgeteilt in "noch durch
+    eine Arbeitsmöglichkeit gedeckt" und "auch das nicht" (nur noch Sekundär-AP
+    verfügbar). Zugewiesene Plätze sind reserviert: Engpässe entstehen nur im
+    Sharing-Pool, wenn der geteilte Bedarf `shared_ap` übersteigt.
 
     Returns
     -------
@@ -2111,8 +2117,9 @@ def _daily_ap_shortfall_shares(
     demand_shared = slot_totals_df["einzel_ap"].to_numpy(dtype=float)
     demand_fixed = slot_totals_df["einzel_ap_fixed"].to_numpy(dtype=float)
     demand = demand_shared + demand_fixed
-    standard_supply = shared_ap + zugewiesen_ap
-    shortfall_standard = np.clip(demand - standard_supply, 0.0, None)
+    # Zugewiesene Plätze sind reserviert: auch leer stehen sie dem Sharing-Pool
+    # nicht zur Verfügung. Ausweichen muss nur, wer keinen geteilten Platz findet.
+    shortfall_standard = np.clip(demand_shared - shared_ap, 0.0, None)
     covered_arbeitsmoeglichkeit = np.minimum(shortfall_standard, arbeitsmoeglichkeiten)
     shortfall_sekundaer = np.clip(shortfall_standard - arbeitsmoeglichkeiten, 0.0, None)
 
@@ -2258,7 +2265,8 @@ class _DemandGrid:
     Attributes
     ----------
     demand : np.ndarray
-        Einzel-AP-Bedarf je Slot (Sharing-Pool + zugewiesene Plätze).
+        Bedarf an Standard-APs je Slot: Sharing-Pool plus alle zugewiesenen
+        Plätze (reserviert, auch wenn die Person fehlt).
     day_codes : np.ndarray
         Laufende Tagesnummer je Slot, passend zu `demand`.
     n_days : int
@@ -2280,7 +2288,9 @@ class _DemandGrid:
 
 
 def _demand_grid(
-    slot_totals_df: pd.DataFrame, replication: Optional[int] = None
+    slot_totals_df: pd.DataFrame,
+    replication: Optional[int] = None,
+    zugewiesen_ap: float = 0.0,
 ) -> _DemandGrid:
     """Baut das `_DemandGrid` aus den Slot-Summen.
 
@@ -2289,16 +2299,18 @@ def _demand_grid(
     Kandidaten durchprobieren, ohne die Slot-Tabelle erneut zu gruppieren.
     """
     df = _filter_replication(slot_totals_df, replication)
-    demand = df["einzel_ap"].to_numpy(dtype=float) + df["einzel_ap_fixed"].to_numpy(
-        dtype=float
-    )
+    demand_shared = df["einzel_ap"].to_numpy(dtype=float)
+    # Bedarf an Standard-APs bei reservierten zugewiesenen Plätzen: geteilter
+    # Bedarf plus alle zugewiesenen Plätze, ob besetzt oder nicht (wie im Tagespeak).
+    demand = demand_shared + float(zugewiesen_ap)
+    bedarf = demand_shared + df["einzel_ap_fixed"].to_numpy(dtype=float)
     if demand.size == 0:
         return _DemandGrid(
             demand, np.zeros(0, dtype=int), 0, np.zeros(0), np.zeros(0, dtype=int), 1
         )
     day_codes = df.groupby(["replication", "date"], sort=False).ngroup().to_numpy()
     n_days = int(day_codes.max()) + 1
-    bedarf_h = np.bincount(day_codes, weights=demand * SLOT_LEN_HOURS, minlength=n_days)
+    bedarf_h = np.bincount(day_codes, weights=bedarf * SLOT_LEN_HOURS, minlength=n_days)
     # Alle Slots eines Tages gehören zum selben Lauf - eine Zuweisung je Slot
     # genügt, um je Tag die Laufnummer zu kennen.
     rep_codes, reps = pd.factorize(df["replication"])
@@ -2452,7 +2464,7 @@ def compute_ap_empfehlung(
         bei unveränderten Arbeitsmöglichkeiten.
     """
     zugewiesen_ap = int(zugewiesen_ap)
-    grid = _demand_grid(slot_totals_df, replication)
+    grid = _demand_grid(slot_totals_df, replication, zugewiesen_ap)
     basis = {"replication": replication, "quantile": quantile, "n_laeufe": grid.n_reps}
     if grid.n_days == 0:
         return {
@@ -2555,7 +2567,7 @@ def plot_meetingrooms(all_meetings: pd.DataFrame, size: str):
     # 4. Zusatzlinien
     max_daily_peak = daily_peaks.max()
     max_avg_peak = avg_peaks_per_rep.max()
-    mean_avg_peak = avg_peaks_per_rep.mean()
+    mean_avg_peak = avg_peaks_per_rep.median()
 
     fig, ax = plt.subplots(figsize=(10, 6))
     bars = ax.bar(

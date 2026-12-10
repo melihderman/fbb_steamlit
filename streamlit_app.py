@@ -19,6 +19,7 @@ einem Quantil über alle Läufe (Standard) oder auf einem einzelnen Lauf aus
 Start:  streamlit run streamlit_app.py
 """
 
+import math
 from datetime import date
 
 import pandas as pd
@@ -564,7 +565,8 @@ if "sim_results" in st.session_state:
         lo, hi = room_bounds[size]
         col.metric(
             f"{size.capitalize()} ({lo}–{hi} P)",
-            f"{room_stats[size]['max_avg_peak']:.0f}",
+            # Aufrunden: ein angebrochener Raum ist für die Planung ein ganzer Raum
+            f"{math.ceil(room_stats[size]['max_avg_peak'] - 1e-9)}",
         )
     with st.expander("Verteilung ansehen"):
         for size in ROOM_ORDER:
