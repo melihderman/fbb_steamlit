@@ -81,13 +81,14 @@ AP_WIDGET_KEYS = {
 DEFAULT_START_DATE = date(2025, 1, 1)
 DEFAULT_END_DATE = date(2025, 12, 31)
 
-#: Relative Präsenz je Wochentag (Mo-Fr).
+#: Relative Präsenz je Wochentag (Mo-Fr), Ø Anwesenheit in % der Mitarbeitenden
+#: nach Leesman (2025), wie im Webtool; nur das Verhältnis zählt (wird normiert).
 DEFAULT_WEEK_FACTOR = {
-    "mon": 0.175,
-    "tue": 0.245,
-    "wed": 0.23,
-    "thu": 0.23,
-    "fri": 0.12,
+    "mon": 0.25,
+    "tue": 0.39,
+    "wed": 0.37,
+    "thu": 0.41,
+    "fri": 0.21,
 }
 
 #: Relatives Gewicht je ISO-Kalenderwoche (Ferien-/Saisoneffekte).
